@@ -1,4 +1,4 @@
-﻿# QuantLab
+# QuantLab
 
 Backtesting and paper-trading platform for equities and crypto, built as a long-running side project.
 
@@ -255,9 +255,11 @@ cd web && cp .env.local.example .env.local && npm install && npm run dev
 
 ## Observability
 
-Prometheus + Grafana run in Docker; the apps keep running on the host and Prometheus scrapes them through `host.docker.internal` (the compose file adds it as an `extra_hosts` entry, so it works on Windows and Linux).
+Prometheus + Grafana run in Docker next to the apps (see [Docker and CI](#docker-and-ci)) and scrape them by compose service name (`api:8000`, `gateway:9100`, `worker:9101`, `consumer:9102`). To keep the apps on the host instead, start Prometheus with `PROMETHEUS_CONFIG=./observability/prometheus.host.yml`: that file scrapes through `host.docker.internal` (the compose file adds it as an `extra_hosts` entry, so it works on Windows and Linux).
 
 ```bash
+# apps on the host (use the host Prometheus config, see above)
+export PROMETHEUS_CONFIG=./observability/prometheus.host.yml
 docker compose up -d redis timescaledb prometheus grafana
 uvicorn quantlab.api.app:app --port 8000                          # API:      :8000/metrics
 cd gateway && go run ./cmd/gateway                                # gateway:  :9100/metrics
@@ -267,7 +269,7 @@ python -m quantlab.stream.consumer                                # consumer: :9
 
 - Grafana: <http://localhost:3001>, login `admin` / `admin` (local demo only; set `GRAFANA_ADMIN_PASSWORD` in `.env` to change it). The Prometheus datasource and the **QuantLab overview** dashboard are provisioned from `observability/grafana/`, nothing to click.
 - Prometheus: <http://localhost:9090> (Status > Targets shows which processes it can reach). Scrapes every 5 s, keeps 7 days.
-- A target that isn't running just shows as `down`; the other panels keep working. If Windows asks about the firewall for the Go gateway or Python on first run, allow private networks, otherwise the container can't reach the host.
+- A target that isn't running just shows as `down`; the other panels keep working. With the host Prometheus config, if Windows asks about the firewall for the Go gateway or Python on first run, allow private networks, otherwise the container can't reach the host.
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -295,6 +297,50 @@ Dashboard rows:
 
 Only the paper gauges are computed at scrape time; everything else is incremented where the event happens. Route labels use the matched template (`/bars/{symbol}`), so cardinality stays bounded no matter how many symbols or job ids are requested.
 
+## Docker and CI
+
+Every part of the stack has a Dockerfile and `docker-compose.yml` wires them to TimescaleDB and Redis:
+
+| Service | Image | Port | What |
+|---|---|---|---|
+| `timescaledb`, `redis` | upstream images | 5432, 6379 | storage and the trade stream (health-checked) |
+| `migrate` | `backend/Dockerfile` | - | one-shot: creates the `bars` table / hypertable, the others wait for it |
+| `api` | `backend/Dockerfile` | 8000 | FastAPI + WebSockets (`/health` is its healthcheck) |
+| `worker` | `backend/Dockerfile` | - | Celery worker for backtest / train jobs |
+| `consumer` | `backend/Dockerfile` | - | trades stream -> 1m bars |
+| `gateway` | `gateway/Dockerfile` | - | Go gateway, Coinbase websocket -> Redis Stream |
+| `web` | `web/Dockerfile` | 3000 | Next.js dashboard (standalone build) |
+| `prometheus`, `grafana` | upstream images | 9090, 3001 | scrape the services by name, provisioned dashboard |
+
+```bash
+cp .env.example .env              # optional: every variable has a default
+docker compose up -d --build      # first build takes a few minutes
+docker compose ps                 # api shows "healthy" once the database answers
+```
+
+Then open the dashboard at <http://localhost:3000>, the API docs at <http://localhost:8000/docs> and Grafana at <http://localhost:3001> (`admin` / `admin`). The gateway needs outbound internet (public Coinbase feed, no key) and the first minute bars show up a minute after it starts. `docker compose down` stops everything and keeps the data volumes, `down -v` wipes them.
+
+Things worth knowing:
+
+- Inside the compose network the apps use `redis://redis:6379/0` and `timescaledb:5432`; compose builds those URLs from the `POSTGRES_*` variables, so the `localhost` URLs in `.env.example` only matter when you run the apps on the host. Infra only: `docker compose up -d timescaledb redis prometheus grafana`.
+- `NEXT_PUBLIC_API_URL` is inlined into the browser bundle at build time, so it is a build arg of the `web` image (default `http://localhost:8000`, the address your browser uses, not the container name). Change it in `.env` and rebuild.
+- The backend image has no LightGBM / torch by default, which keeps it at ~1 GB instead of several. `train` jobs need them: set `BACKEND_EXTRAS=ml` in `.env` and rebuild (torch comes from the CPU wheel index). Backtests and everything else work without.
+- Images run as a non-root user, use multi-stage builds, and have `.dockerignore` files so tests, `node_modules` and virtualenvs stay out of the build context. Sizes: backend ~970 MB, web ~320 MB, gateway ~29 MB.
+- Prometheus scrapes `api:8000`, `gateway:9100`, `worker:9101`, `consumer:9102` (not published on the host). After `up`, Status > Targets shows five `up` targets.
+
+### CI
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`, on free `ubuntu-latest` runners only. The jobs run in parallel, the image build waits for them.
+
+| Job | Steps |
+|---|---|
+| `backend` | `pip install -e ".[dev,ml]"` (CPU torch), `ruff check`, `pytest --cov` (140 tests) |
+| `gateway` | `go vet`, `go test -race` (14 tests) |
+| `web` | `npm ci`, `next lint`, vitest (4 tests), `next build` |
+| `e2e` | `playwright install --with-deps chromium`, 21 Playwright specs (API mocked), report uploaded on failure |
+| `docker` | builds the three images with Buildx + GitHub Actions layer cache (nothing is pushed), `docker compose config` |
+
+Running the same checks one after the other on my laptop (warm caches, no installs) takes about two minutes: ruff 0.4 s, pytest 48 s, go 6.5 s, lint 6.7 s, vitest 3 s, `next build` 30 s, Playwright 20 s. On a hosted runner the installs (torch, `npm ci`, Chromium) and the image builds add a few minutes, but since the jobs run in parallel the wall time is set by the slowest chain, not the sum.
 ## Testing
 
 | Suite | Tool | Tests | Needs |
