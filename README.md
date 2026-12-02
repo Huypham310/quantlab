@@ -1,20 +1,106 @@
 # QuantLab
 
-Backtesting and paper-trading platform for equities and crypto, built as a long-running side project.
+[![CI](https://github.com/Huypham310/quantlab/actions/workflows/ci.yml/badge.svg)](https://github.com/Huypham310/quantlab/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Go](https://img.shields.io/badge/go-gateway-00ADD8)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-Planned pieces:
+A backtesting and paper-trading platform for crypto: market data ingestion, a live trade stream, two backtest engines that must agree, walk-forward research with ML signals, a job-based API, a paper broker with pre-trade risk checks, a web dashboard and Prometheus / Grafana monitoring. Everything uses free public data and runs locally (Docker Compose, no paid services, no API keys).
 
-- market data ingestion (daily equities from Stooq, crypto candles from Coinbase's public API) into TimescaleDB
-- a Go gateway that streams live crypto trades into Redis Streams
-- a backtesting engine (vectorized + event-driven) with realistic fees and slippage
-- ML signals (LightGBM, LSTM) with walk-forward validation
-- FastAPI backend with WebSockets, a paper-trading order manager, and a Next.js dashboard
+## Features
 
-Everything uses free data sources and runs locally.
+- **Market data**: Coinbase and Kraken candles cleaned with Polars and upserted into a TimescaleDB hypertable, cross-checked between exchanges ([Market data](#market-data)).
+- **Live trade stream**: a Go gateway writes Coinbase trades into a Redis Stream; a Python consumer builds 1-minute bars with at-least-once delivery ([Live trade stream](#live-trade-stream)).
+- **Backtesting**: Numba vectorized engine plus an event-driven reference engine, fees, slippage and a no-trade band ([Backtesting](#backtesting)).
+- **Research**: four strategy families, volatility targeting and walk-forward evaluation ([Strategies](#strategies-and-walk-forward-evaluation)).
+- **ML signals**: LightGBM and LSTM with purged walk-forward validation and Optuna tuning ([ML signals](#ml-signals)).
+- **API**: FastAPI + WebSockets, Celery jobs with per-fold progress ([API](#api)).
+- **Paper trading**: in-memory broker with 7 pre-trade risk checks and a daily-loss kill switch ([Paper trading](#paper-trading)).
+- **Dashboard**: Next.js app with live candles, backtest runner and paper order ticket ([Dashboard](#dashboard)).
+- **Observability**: Prometheus metrics from every process and a provisioned Grafana dashboard ([Observability](#observability)).
+- **Docker and CI**: one `docker compose up` for the whole stack, GitHub Actions for lint, tests, e2e and image builds ([Docker and CI](#docker-and-ci), [Testing](#testing)).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CB[Coinbase REST + WebSocket]
+    KR[Kraken REST]
+
+    subgraph Ingest
+        ING[ingest CLI<br/>Polars clean + upsert]
+    end
+
+    subgraph Stream
+        GW[Go gateway]
+        RS[(Redis Stream<br/>trades)]
+        CONS[Python consumer<br/>1m bars]
+    end
+
+    DB[(TimescaleDB<br/>bars)]
+
+    subgraph Backend
+        API[FastAPI<br/>REST + WebSockets]
+        CEL[Celery worker]
+        BT[Backtest engines<br/>Numba + event-driven]
+        ML[Walk-forward ML<br/>LightGBM / LSTM]
+        PAPER[Paper broker<br/>+ risk checks]
+    end
+
+    WEB[Next.js dashboard]
+
+    subgraph Monitoring
+        PROM[Prometheus]
+        GRAF[Grafana]
+    end
+
+    CB --> ING
+    KR --> ING
+    ING --> DB
+    CB -- matches channel --> GW --> RS --> CONS --> DB
+    DB --> API
+    API -- queue jobs --> CEL
+    CEL --> BT
+    CEL --> ML
+    BT --> DB
+    ML --> DB
+    RS -- live prints --> PAPER
+    API --- PAPER
+    RS -- WS /ws/trades --> API
+    API <-- REST + WS --> WEB
+
+    API -. /metrics .-> PROM
+    GW -. /metrics .-> PROM
+    CEL -. /metrics .-> PROM
+    CONS -. /metrics .-> PROM
+    PROM --> GRAF
+```
+
+More detail on each hop is in [docs/architecture.md](docs/architecture.md).
+
+## Design decisions
+
+- **Two backtest engines instead of one.** The fast vectorized engine is only trusted because a slow, structurally look-ahead-free event-driven engine produces the same equity curve (relative difference 1e-14) and a Hypothesis test checks the compiled code against a plain-Python twin.
+- **Event time and ack-after-write in the stream.** Bars are built from the trade's own timestamp with a grace period, and a message is acked only after its bar is stored, so a crashed consumer replays instead of losing data. Writing a bar twice is a no-op.
+- **Walk-forward and purged splits only.** Parameters and models are always chosen on a past window and scored on the next unseen one; the 24 rows before every split are dropped so overlapping labels can't leak. In-sample numbers are shown only to demonstrate how misleading they are.
+- **Costs are part of the result.** Every number includes fees and slippage, and the ML table also shows the pre-cost figures, because that gap is the main finding.
+- **Long jobs go through Celery.** The API validates a request, queues it, and returns `202` with a job id; progress arrives over a WebSocket, so a slow training run never blocks a request.
+- **Risk limits hold by construction.** The paper broker checks the worst case (position plus every open order) before accepting an order and clamps a fill that would overshoot, then property tests try to break that with random order sequences.
+- **Metrics where the event happens.** Counters and histograms are incremented in the code path they describe, with route templates as labels so cardinality stays bounded.
+- **Small, local infrastructure.** SQLite and fakeredis keep the tests dependency-free; TimescaleDB, Redis, Prometheus and Grafana run in Docker for the real stack.
+
+## Quick start
+
+```bash
+cp .env.example .env              # optional: every variable has a default
+docker compose up -d --build      # whole stack, see "Docker and CI"
+```
+
+Then open the dashboard at <http://localhost:3000>, the API docs at <http://localhost:8000/docs> and Grafana at <http://localhost:3001>. To run the pieces on the host instead, follow the commands in each section below. For how the stack is built and checked see [Docker and CI](#docker-and-ci), [Testing](#testing) and [Observability](#observability).
 
 ## Market data
 
-Crypto only for now, from two exchanges' public APIs (no keys):
+Crypto only, from two exchanges' public APIs (no keys):
 
 | Source | Endpoint | History |
 | --- | --- | --- |
@@ -79,14 +165,14 @@ python -m quantlab.data.ingest --symbols BTC-USD,ETH-USD --timeframe 1h --days 1
 python -m quantlab.backtest.run --symbol BTC-USD --fast 24 --slow 168
 ```
 
-First honest result, 3 years of hourly BTC-USD (26,270 bars, Nov 2023 - Nov 2026), 10 bps fee + 5 bps slippage:
+Baseline result, 3 years of hourly BTC-USD (26,270 bars, Nov 2023 - Nov 2026), 10 bps fee + 5 bps slippage:
 
 | | Total return | CAGR | Sharpe | Max drawdown | Trades |
 |---|---:|---:|---:|---:|---:|
 | SMA 24/168, long or flat | -10.9% | -3.8% | 0.04 | 57.1% | 254 |
 | Buy and hold | +121.6% | +30.4% | 0.80 | 53.9% | 1 |
 
-A textbook trend rule loses to holding once costs are paid, which is the bar the strategies and models in the next phases have to clear.
+A textbook trend rule loses to holding once costs are paid, which is the bar the strategies and models below have to clear.
 
 ## Strategies and walk-forward evaluation
 
@@ -124,7 +210,7 @@ What this says:
 - **Nothing beats holding BTC** out of sample after costs; on ETH, momentum and volatility-targeted Donchian do, with roughly half of buy-and-hold's drawdown for the latter.
 - **Volatility targeting mostly buys smaller drawdowns**, not higher returns.
 
-These are the baselines the ML signals in the next phase have to beat.
+These are the baselines the ML signals below have to beat.
 
 ## ML signals
 
@@ -155,7 +241,7 @@ What this says:
 
 - **LightGBM finds nothing** (AUC 0.50-0.52). Its splits lean on volatility features (1-week realized vol is 20-32% of the gain), which predict how much the price moves, not which way.
 - **The LSTM has a small real edge** (AUC 0.52-0.54, positive rank IC on both coins): before costs it beats buy-and-hold on both, with a Sharpe around 0.47.
-- **Costs eat all of it.** 380-460 full position changes in two years at 15 bps each is a 57-69% drag, more than the edge. The fix is to trade less (a wider dead zone around 0.5, longer smoothing, sizing by confidence), but choosing those on this out-of-sample period would be fitting to it, so that's left for a separate validation period.
+- **Costs eat all of it.** 380-460 full position changes in two years at 15 bps each is a 57-69% drag, more than the edge. The fix is to trade less (a wider dead zone around 0.5, longer smoothing, sizing by confidence), but choosing those on this out-of-sample period would be fitting to it, so that is left as future work on a separate validation period.
 
 Reports with per-fold parameters and metrics are written to `backend/reports/`.
 
@@ -340,7 +426,8 @@ Things worth knowing:
 | `e2e` | `playwright install --with-deps chromium`, 21 Playwright specs (API mocked), report uploaded on failure |
 | `docker` | builds the three images with Buildx + GitHub Actions layer cache (nothing is pushed), `docker compose config` |
 
-Running the same checks one after the other on my laptop (warm caches, no installs) takes about two minutes: ruff 0.4 s, pytest 48 s, go 6.5 s, lint 6.7 s, vitest 3 s, `next build` 30 s, Playwright 20 s. On a hosted runner the installs (torch, `npm ci`, Chromium) and the image builds add a few minutes, but since the jobs run in parallel the wall time is set by the slowest chain, not the sum.
+Running the same checks one after the other on my laptop (warm caches, no installs) takes about two minutes: ruff 0.4 s, pytest 48 s, go 6.5 s, lint 6.7 s, vitest 3 s, `next build` 30 s, Playwright 20 s. On a hosted runner the installs (torch, `npm ci`, Chromium) and the image builds add a few minutes, but since the jobs run in parallel the wall time is set by the slowest chain, not the sum. The live run history is on the [Actions tab](https://github.com/Huypham310/quantlab/actions/workflows/ci.yml).
+
 ## Testing
 
 | Suite | Tool | Tests | Needs |
@@ -379,5 +466,4 @@ The first run of the metrics property found a real bug: CAGR of a window of a fe
 
 ## License
 
-
-MIT
+MIT, see [LICENSE](LICENSE).
